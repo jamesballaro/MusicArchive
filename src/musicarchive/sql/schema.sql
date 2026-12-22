@@ -132,3 +132,10 @@ CREATE TABLE IF NOT EXISTS integrity_check (
   detail         TEXT,
   PRIMARY KEY (audio_file_id, checked_at)
 );
+
+-- ---------- Resolver ----------
+CREATE TABLE IF NOT EXISTS mb_cache (
+  key         TEXT PRIMARY KEY,   -- 'isrc:XXXX' or 'text:["title","artist"]'
+  body        TEXT NOT NULL,      -- JSON list of recordings
+  fetched_at  TEXT NOT NULL
+);

@@ -1,0 +1,66 @@
+[
+    "recording-list": [
+        {
+            "id": "ecafc47f-ba2d-4ae3-a8a8-ebf30c4a09e0",
+            "ext:score": "100",
+            "title": "Thinking Woman\u2019s Lament",
+            "length": "236636",
+            "artist-credit": [
+                {
+                    "name": "Hysterical Love Project",
+                    "artist": {
+                        "id": "adce3159-ef95-4067-94a5-3cf55c4fe2ff",
+                        "name": "Hysterical Love Project",
+                        "sort-name": "Hysterical Love Project",
+                        "disambiguation": "T\u0101maki Makaurau/Auckland-based duo consisting of Brooklyn Mellar and Ike Zwanikken"
+                    }
+                }
+            ],
+            "release-list": [
+                {
+                    "id": "e9951e0b-c015-40d9-9def-35b59073d9df",
+                    "title": "February\u2019s Album",
+                    "status": "Official",
+                    "release-group": {
+                        "id": "d64c24c1-0650-42ea-b179-edc156bdae57",
+                        "type": "Album",
+                        "title": "February\u2019s Album",
+                        "primary-type": "Album"
+                    },
+                    "date": "2026-10-20",
+                    "country": "XW",
+                    "release-event-list": [
+                        {
+                            "date": "2026-10-20",
+                            "area": {
+                                "id": "525d4e18-3d00-31b9-a58b-a146a916de8f",
+                                "name": "[Worldwide]",
+                                "sort-name": "[Worldwide]",
+                                "iso-3166-1-code-list": [
+                                    "XW"
+                                ]
+                            }
+                        }
+                    ],
+                    "medium-list": [
+                        {
+                            "position": "1",
+                            "format": "Digital Media",
+                            "track-list": [
+                                {
+                                    "id": "49543638-04d5-437b-ab52-cd04e785c11b",
+                                    "number": "7",
+                                    "title": "Thinking Woman\u2019s Lament",
+                                    "length": "236636",
+                                    "track_or_recording_length": "236636"
+                                }
+                            ],
+                            "track-count": 10
+                        }
+                    ],
+                    "medium-track-count": 10,
+                    "medium-count": 1
+                }
+            ],
+            "artist-credit-phrase": "Hysterical Love Project"
+      ]
