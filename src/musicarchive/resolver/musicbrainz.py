@@ -15,6 +15,8 @@ import musicbrainzngs as mb
 from musicbrainzngs import musicbrainz as _mbz
 from tqdm import tqdm
 
+from ..models import Resolution
+
 # Seconds to wait after each failed try: 10 tries over about 5 minutes per request.
 RETRY_DELAYS = (2, 4, 8, 16, 30, 45, 60, 60, 60)
 LOOKUP_DELAYS = (2, 4, 8)  # shorter: the lookup is only a fallback
@@ -224,18 +226,18 @@ def _evaluate(track, rec: dict, method: str) -> tuple | None:
         return None
 
     rank = (other_album, other_artist, diff is None, diff or 0, -score, rec["id"])
-    return rank, {
-        "mb_recording_id": rec["id"],
-        "title": rec["title"],
-        "artist_credit": _credit_phrase(rec),
-        "length_ms": length,
-        "mb_release_id": release["id"] if release else None,
-        "method": method,
-        "confidence": score / 100,
-    }
+    return rank, Resolution(
+        mb_recording_id=rec["id"],
+        title=rec["title"],
+        artist_credit=_credit_phrase(rec),
+        length_ms=length,
+        mb_release_id=release["id"] if release else None,
+        method=method,
+        confidence=score / 100,
+    )
 
 
-def pick_recording(track, recordings: list[dict], method: str) -> dict | None:
+def pick_recording(track, recordings: list[dict], method: str) -> Resolution | None:
     """Return a flat result for the best acceptable recording, or None.
 
     method 'isrc': the ISRC is already strong evidence, so a missing length is tolerated.
@@ -246,14 +248,14 @@ def pick_recording(track, recordings: list[dict], method: str) -> dict | None:
     return best[1] if best else None
 
 
-def unmatched(track) -> dict:
+def unmatched(track) -> Resolution:
     """The result stored when MusicBrainz answered but nothing was acceptable."""
-    return {
-        "mb_recording_id": None,
-        "title": track["title"],
-        "artist_credit": ", ".join(spotify_artists(track)),
-        "length_ms": track["duration_ms"],
-        "mb_release_id": None,
-        "method": "none",
-        "confidence": None,
-    }
+    return Resolution(
+        mb_recording_id=None,
+        title=track["title"],
+        artist_credit=", ".join(spotify_artists(track)),
+        length_ms=track["duration_ms"],
+        mb_release_id=None,
+        method="none",
+        confidence=None,
+    )

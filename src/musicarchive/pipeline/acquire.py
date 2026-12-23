@@ -1,0 +1,216 @@
+"""Work the job queue: search, rank, download. Ends each successful job at VALIDATING.
+
+The database is the memory, so it is safe to interrupt and re-run. Run one copy at a time.
+Each step takes the run's state and returns a new one, and never waits for a job.
+"""
+
+import json
+import sqlite3
+import time
+from collections import Counter
+from dataclasses import replace
+from datetime import timedelta
+
+from slskd_api import SlskdClient
+from tqdm import tqdm
+
+from ..models import FetchStatus, Run, Search, Watch
+from ..providers import soulseek
+from ..sql.db import (
+    ACQUIRE_QUEUE,
+    DOWNLOADING,
+    JOB_TARGET,
+    NEXT_CANDIDATE,
+    count_jobs,
+    fail_download,
+    finish_download,
+    move_job,
+    record_no_match,
+    requeue_interrupted,
+    save_candidates,
+    start_download,
+    utcnow,
+)
+from .resolve import COOLDOWN_SECONDS, MAX_CONSECUTIVE_FAILURES
+from .scoring import build_target, rank
+
+# The Soulseek server bans accounts that search too often.
+SEARCH_INTERVAL_S = 7
+MAX_SEARCHES = 2
+MAX_DOWNLOADS = 5
+MAX_READY = 10  # don't search far ahead: results go stale
+MAX_CANDIDATES = 4
+BACKOFF_DAYS = (1, 7, 30, 90)
+STALE_AFTER = timedelta(hours=12)
+QUEUE_LIMIT_S = 30 * 60
+STALL_LIMIT_S = 5 * 60
+MISSING_LIMIT_S = 60
+TICK_S = 1
+
+
+# ---------- Decisions (no network, no database) ----------
+
+
+def advance(watch: Watch | None, candidate_id: int, status: FetchStatus, now: float) -> Watch:
+    """Restart the clock whenever the transfer changes phase or receives bytes."""
+    if watch and (watch.status.phase, watch.status.bytes_done) == (status.phase, status.bytes_done):
+        return watch
+    return Watch(candidate_id, status, now)
+
+
+def timed_out(watch: Watch, now: float) -> bool:
+    limits = {"queued": QUEUE_LIMIT_S, "active": STALL_LIMIT_S, "missing": MISSING_LIMIT_S}
+    limit = limits.get(watch.status.phase)
+    return limit is not None and now - watch.since > limit
+
+
+def replace_at(items: tuple, index: int, *new) -> tuple:
+    return items[:index] + new + items[index + 1 :]
+
+
+# ---------- Steps ----------
+
+
+def admit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
+    """Start work on the next queued job if there is room."""
+    full = len(run.searches) >= MAX_SEARCHES
+    backlog = not run.search_only and count_jobs(conn, "CANDIDATES_READY") >= MAX_READY
+    if not run.queue or full or backlog:
+        return run
+    job_id, rest = run.queue[0], run.queue[1:]
+    row = conn.execute(JOB_TARGET, (job_id,)).fetchone()
+    target = build_target(row) if row else None
+    with conn:
+        move_job(conn, job_id, "SEARCHING")
+    if target is None or not target.queries:
+        record_no_match(conn, job_id, BACKOFF_DAYS)
+        return replace(run, queue=rest, outcomes=(*run.outcomes, "no_match"))
+    return replace(run, queue=rest, searches=(*run.searches, Search(job_id, target)))
+
+
+def submit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
+    """Send one waiting search, no faster than the rate limit."""
+    now = time.monotonic()
+    if now - run.last_search < SEARCH_INTERVAL_S:
+        return run
+    for index, search in enumerate(run.searches):
+        if search.search_id is None:
+            search_id = soulseek.start_search(client, search.target.queries[search.attempt])
+            searches = replace_at(run.searches, index, replace(search, search_id=search_id))
+            return replace(run, searches=searches, last_search=now)
+    return run
+
+
+def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
+    """Handle one finished search: keep its best candidates, or try the next query."""
+    for index, search in enumerate(run.searches):
+        if search.search_id is None:
+            continue
+        found = soulseek.poll_search(client, search.search_id)
+        if found is None:
+            continue
+        ranked = rank(search.target, found, MAX_CANDIDATES)
+        query = search.target.queries[search.attempt]
+        if ranked:
+            save_candidates(conn, search.job_id, query, ranked)
+            tqdm.write(f"Found {len(ranked)} for {search.target.title!r}")
+            outcome = "found"
+        elif search.attempt + 1 < len(search.target.queries):
+            retry = replace(search, attempt=search.attempt + 1, search_id=None)
+            return replace(run, searches=replace_at(run.searches, index, retry))
+        else:
+            if not soulseek.is_online(client):  # an empty result from a dropped login means nothing
+                raise soulseek.ServiceError("slskd lost its Soulseek login")
+            record_no_match(conn, search.job_id, BACKOFF_DAYS)
+            tqdm.write(f"No match for {search.target.title!r}")
+            outcome = "no_match"
+        return replace(
+            run, searches=replace_at(run.searches, index), outcomes=(*run.outcomes, outcome)
+        )
+    return run
+
+
+def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
+    """Finish, fail or keep waiting on every active download."""
+    if run.search_only:
+        return run
+    previous = {w.candidate_id: w for w in run.watches}
+    watches, outcomes = [], []
+    for row in conn.execute(DOWNLOADING, {"provider": soulseek.NAME}).fetchall():
+        ref = json.loads(row["provider_ref"])
+        now = time.monotonic()
+        status = soulseek.poll_fetch(client, ref)
+        watch = advance(previous.get(row["id"]), row["id"], status, now)
+        if status.phase == "done":
+            finish_download(conn, row["id"], row["job_id"])
+            tqdm.write(f"Downloaded {ref['filename']}")
+            outcomes.append("downloaded")
+        elif status.phase == "failed" or timed_out(watch, now):
+            soulseek.cancel_fetch(client, ref)
+            reason = status.detail or f"{status.phase} for too long"
+            fail_download(conn, row["id"], row["job_id"], reason, BACKOFF_DAYS)
+            tqdm.write(f"Download failed ({reason}): {ref['filename']}")
+            outcomes.append("failed_download")
+        else:
+            watches.append(watch)
+    return replace(run, watches=tuple(watches), outcomes=(*run.outcomes, *outcomes))
+
+
+def fill_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
+    """Start one more download if a slot is free."""
+    if run.search_only or count_jobs(conn, "DOWNLOADING") >= MAX_DOWNLOADS:
+        return run
+    row = conn.execute(NEXT_CANDIDATE, {"provider": soulseek.NAME}).fetchone()
+    if row is None:
+        return run
+    start_download(conn, row["id"], row["job_id"])
+    if soulseek.start_fetch(client, json.loads(row["provider_ref"])):
+        return run
+    fail_download(conn, row["id"], row["job_id"], "refused by peer", BACKOFF_DAYS)
+    return replace(run, outcomes=(*run.outcomes, "failed_download"))
+
+
+STEPS = (check_downloads, fill_downloads, collect, admit, submit)
+
+
+def finished(conn: sqlite3.Connection, run: Run) -> bool:
+    if run.queue or run.searches:
+        return False
+    return run.search_only or not (
+        count_jobs(conn, "CANDIDATES_READY") or count_jobs(conn, "DOWNLOADING")
+    )
+
+
+def acquire(
+    conn: sqlite3.Connection,
+    client: SlskdClient,
+    limit: int | None = None,
+    search_only: bool = False,
+) -> dict:
+    """Run until there is nothing left to do. Jobs already part-way are always continued."""
+    requeue_interrupted(conn, STALE_AFTER)
+    jobs = conn.execute(ACQUIRE_QUEUE, {"now": utcnow()}).fetchall()[:limit]
+    run = Run(queue=tuple(row["id"] for row in jobs), search_only=search_only)
+    failures = 0
+
+    while not finished(conn, run):
+        try:
+            if not soulseek.is_online(client):
+                raise soulseek.ServiceError("slskd is not logged in to Soulseek")
+            for step in STEPS:
+                run = step(conn, client, run)
+            failures = 0
+        except soulseek.ServiceError as exc:
+            failures += 1
+            if failures >= MAX_CONSECUTIVE_FAILURES:
+                tqdm.write(f"Stopping after {failures} failed requests in a row: {exc!r}")
+                break
+            tqdm.write(f"{exc!r}. Pausing {COOLDOWN_SECONDS}s")
+            time.sleep(COOLDOWN_SECONDS)
+            # slskd may have restarted and forgotten our searches, so send them again.
+            run = replace(run, searches=tuple(replace(s, search_id=None) for s in run.searches))
+        time.sleep(TICK_S)
+
+    counts = Counter(found=0, no_match=0, downloaded=0, failed_download=0)
+    counts.update(run.outcomes)
+    return dict(counts)

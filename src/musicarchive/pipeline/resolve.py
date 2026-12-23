@@ -9,6 +9,7 @@ from collections import Counter
 
 from tqdm import tqdm
 
+from ..models import Resolution
 from ..resolver.musicbrainz import (
     DURATION_TOLERANCE_MS,
     ServiceError,
@@ -52,7 +53,7 @@ def search_batch(conn: sqlite3.Connection, batch: list) -> dict | None:
         return None
 
 
-def match_by_text(conn: sqlite3.Connection, track) -> dict | None:
+def match_by_text(conn: sqlite3.Connection, track) -> Resolution | None:
     artists = spotify_artists(track)
     if not artists or not track["title"]:
         return None
@@ -128,11 +129,11 @@ def record(conn: sqlite3.Connection, tracks: list, outcome, dry_run: bool) -> st
         track = tracks[0]  # a match always belongs to exactly one track
         try:
             if dry_run:
-                release = outcome["mb_release_id"]
-                tqdm.write(f"{track['title']}: {outcome['method']} release={release}")
+                release = outcome.mb_release_id
+                tqdm.write(f"{track['title']}: {outcome.method} release={release}")
             else:
                 save_resolution(conn, track, outcome, DURATION_TOLERANCE_MS)
-            return outcome["method"]
+            return outcome.method
         except Exception as exc:  # one bad track must not end the run
             outcome = exc
     tqdm.write(f"FAILED {len(tracks)} track(s), first {tracks[0]['title']!r}: {outcome!r}")
