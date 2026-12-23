@@ -21,6 +21,7 @@ from ..sql.db import (
     DOWNLOADING,
     JOB_TARGET,
     NEXT_CANDIDATE,
+    UNLOCATED,
     count_jobs,
     fail_download,
     finish_download,
@@ -28,6 +29,7 @@ from ..sql.db import (
     record_no_match,
     requeue_interrupted,
     save_candidates,
+    save_local_paths,
     start_download,
     utcnow,
 )
@@ -173,6 +175,16 @@ def fill_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> R
 STEPS = (check_downloads, fill_downloads, collect, admit, submit)
 
 
+def locate_files(conn: sqlite3.Connection, client: SlskdClient) -> None:
+    """Record where downloads landed. Anything missed is picked up by a later run."""
+    rows = conn.execute(UNLOCATED, {"provider": soulseek.NAME}).fetchall()
+    refs = {row["id"]: json.loads(row["provider_ref"]) for row in rows}
+    try:
+        save_local_paths(conn, soulseek.local_paths(client, refs))
+    except soulseek.ServiceError as exc:
+        tqdm.write(f"Could not look up file paths: {exc!r}")
+
+
 def finished(conn: sqlite3.Connection, run: Run) -> bool:
     if run.queue or run.searches:
         return False
@@ -189,6 +201,7 @@ def acquire(
 ) -> dict:
     """Run until there is nothing left to do. Jobs already part-way are always continued."""
     requeue_interrupted(conn, STALE_AFTER)
+    locate_files(conn, client)
     jobs = conn.execute(ACQUIRE_QUEUE, {"now": utcnow()}).fetchall()[:limit]
     run = Run(queue=tuple(row["id"] for row in jobs), search_only=search_only)
     failures = 0
@@ -211,6 +224,7 @@ def acquire(
             run = replace(run, searches=tuple(replace(s, search_id=None) for s in run.searches))
         time.sleep(TICK_S)
 
+    locate_files(conn, client)
     counts = Counter(found=0, no_match=0, downloaded=0, failed_download=0)
     counts.update(run.outcomes)
     return dict(counts)

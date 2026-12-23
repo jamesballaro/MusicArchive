@@ -40,21 +40,30 @@ ON CONFLICT(spotify_id) DO UPDATE SET last_snapshot_id = excluded.last_snapshot_
 
 # A second sighting of an MBID only fills gaps. RETURNING gives the id for new and existing rows.
 UPSERT_RECORDING = """
-INSERT INTO recording (mb_recording_id, title, artist_credit, length_ms, created_at)
-VALUES (:mb_recording_id, :title, :artist_credit, :length_ms, :created_at)
+INSERT INTO recording
+  (mb_recording_id, title, artist_credit, length_ms, mb_artist_ids_json, created_at)
+VALUES
+  (:mb_recording_id, :title, :artist_credit, :length_ms, :mb_artist_ids_json, :created_at)
 ON CONFLICT(mb_recording_id) DO UPDATE SET
-  length_ms = COALESCE(recording.length_ms, excluded.length_ms)
+  length_ms = COALESCE(recording.length_ms, excluded.length_ms),
+  mb_artist_ids_json = COALESCE(recording.mb_artist_ids_json, excluded.mb_artist_ids_json)
 RETURNING id
 """
 
 UPSERT_RESOLUTION = """
 INSERT INTO spotify_resolution
-  (spotify_id, recording_id, mb_release_id, method, confidence, resolved_at)
+  (spotify_id, recording_id, mb_release_id, mb_release_group_id, release_date,
+   disc_number, track_number, method, confidence, resolved_at)
 VALUES
-  (:spotify_id, :recording_id, :mb_release_id, :method, :confidence, :resolved_at)
+  (:spotify_id, :recording_id, :mb_release_id, :mb_release_group_id, :release_date,
+   :disc_number, :track_number, :method, :confidence, :resolved_at)
 ON CONFLICT(spotify_id) DO UPDATE SET
   recording_id  = excluded.recording_id,
   mb_release_id = excluded.mb_release_id,
+  mb_release_group_id = excluded.mb_release_group_id,
+  release_date  = excluded.release_date,
+  disc_number   = excluded.disc_number,
+  track_number  = excluded.track_number,
   method        = excluded.method,
   confidence    = excluded.confidence,
   resolved_at   = excluded.resolved_at
@@ -131,6 +140,23 @@ VALUES
 """
 
 
+# Downloads whose file we have not found on disk yet.
+UNLOCATED = """
+SELECT id, provider_ref FROM candidate
+WHERE status = 'downloaded' AND local_path IS NULL AND provider = :provider
+"""
+
+# Columns added after the first release of schema.sql, for databases that predate them.
+ADDED_COLUMNS = (
+    ("recording", "mb_artist_ids_json", "TEXT"),
+    ("spotify_resolution", "mb_release_group_id", "TEXT"),
+    ("spotify_resolution", "release_date", "TEXT"),
+    ("spotify_resolution", "disc_number", "INTEGER"),
+    ("spotify_resolution", "track_number", "TEXT"),
+    ("candidate", "local_path", "TEXT"),
+)
+
+
 def utcnow() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -141,7 +167,15 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(Path(__file__).with_name("schema.sql").read_text())
+    add_missing_columns(conn)
     return conn
+
+
+def add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, column, kind in ADDED_COLUMNS:
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
 def cache_get(conn: sqlite3.Connection, key: str) -> list[dict] | None:
@@ -310,3 +344,12 @@ def fail_download(
             move_job(conn, job_id, "CANDIDATES_READY", {"failed": candidate_id})
     if not remaining:
         record_no_match(conn, job_id, backoff_days)
+
+
+def save_local_paths(conn: sqlite3.Connection, paths: dict[int, str]) -> None:
+    """Candidate id to the file's path on disk."""
+    with conn:
+        conn.executemany(
+            "UPDATE candidate SET local_path = ? WHERE id = ?",
+            [(path, candidate_id) for candidate_id, path in paths.items()],
+        )

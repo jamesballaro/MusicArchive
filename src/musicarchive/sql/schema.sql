@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS recording (
   title            TEXT NOT NULL,
   artist_credit    TEXT NOT NULL,
   length_ms        INTEGER,
-  created_at       TEXT NOT NULL
+  created_at       TEXT NOT NULL,
+  mb_artist_ids_json TEXT                     -- JSON list, in credit order
 );
 
 CREATE TABLE IF NOT EXISTS spotify_resolution (
@@ -49,7 +50,11 @@ CREATE TABLE IF NOT EXISTS spotify_resolution (
   mb_release_id  TEXT,
   method         TEXT NOT NULL CHECK (method IN ('isrc','search','manual','none')),
   confidence     REAL,
-  resolved_at    TEXT NOT NULL
+  resolved_at    TEXT NOT NULL,
+  mb_release_group_id TEXT,                   -- these four describe mb_release_id
+  release_date   TEXT,
+  disc_number    INTEGER,
+  track_number   TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_resolution_recording ON spotify_resolution(recording_id);
 
@@ -93,7 +98,8 @@ CREATE TABLE IF NOT EXISTS candidate (
   status          TEXT NOT NULL CHECK (status IN (
                     'pending','downloading','downloaded','rejected','failed','accepted')),
   reject_reason   TEXT,
-  created_at      TEXT NOT NULL
+  created_at      TEXT NOT NULL,
+  local_path      TEXT                        -- where the provider put the download
 );
 CREATE TABLE IF NOT EXISTS audio_file (
   id                 INTEGER PRIMARY KEY,

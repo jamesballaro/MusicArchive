@@ -167,6 +167,25 @@ def _credit_phrase(recording: dict) -> str:
     )
 
 
+def artist_ids_json(recording: dict) -> str | None:
+    """MusicBrainz artist IDs in credit order."""
+    credit = recording.get("artist-credit", [])
+    ids = [part["artist"]["id"] for part in credit if isinstance(part, dict)]
+    return json.dumps(ids) if ids else None
+
+
+def release_details(release: dict) -> dict:
+    """What we keep about a release. Direct lookups lack the release group and position."""
+    medium: dict = next(iter(release.get("medium-list", [])), {})
+    track: dict = next(iter(medium.get("track-list", [])), {})
+    return {
+        "mb_release_group_id": release.get("release-group", {}).get("id"),
+        "release_date": release.get("date"),
+        "disc_number": int(medium["position"]) if medium.get("position") else None,
+        "track_number": track.get("number"),
+    }
+
+
 def _artist_matches(track, recording: dict) -> bool:
     """True if any Spotify artist equals a credited name or alias."""
     names = {_credit_phrase(recording)}
@@ -234,6 +253,8 @@ def _evaluate(track, rec: dict, method: str) -> tuple | None:
         mb_release_id=release["id"] if release else None,
         method=method,
         confidence=score / 100,
+        mb_artist_ids_json=artist_ids_json(rec),
+        **release_details(release or {}),
     )
 
 

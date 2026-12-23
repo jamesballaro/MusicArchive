@@ -3,6 +3,7 @@
 Requests raise ServiceError when slskd could not be asked, which is never "no match".
 """
 
+import json
 from collections.abc import Mapping
 from contextlib import suppress
 
@@ -14,6 +15,7 @@ from ..models import Candidate, FetchStatus
 NAME = "soulseek"  # stored with each candidate
 SEARCH_TIMEOUT_MS = 15000
 REQUEST_TIMEOUT_S = 30
+EVENT_PAGE = 100
 
 ServiceError = requests.RequestException  # so callers need not import requests
 
@@ -92,6 +94,30 @@ def poll_fetch(client: slskd_api.SlskdClient, ref: Mapping) -> FetchStatus:
         reason = ": ".join(filter(None, (state, transfer.get("exception"))))
         return FetchStatus("failed", done, reason)
     return FetchStatus("active" if "InProgress" in state else "queued", done, state)
+
+
+def local_paths(client: slskd_api.SlskdClient, refs: Mapping[int, Mapping]) -> dict[int, str]:
+    """Where each download ended up, from slskd's event log (newest first)."""
+    wanted = {(ref["username"], ref["filename"]): key for key, ref in refs.items()}
+    found, offset = {}, 0
+    while wanted:
+        # slskd-api's events.get ignores its paging arguments, so ask directly.
+        response = client.events.session.get(
+            f"{client.events.api_url}/events", params={"offset": offset, "limit": EVENT_PAGE}
+        )
+        response.raise_for_status()
+        events = response.json()
+        for event in events:
+            if event["type"] != "DownloadFileComplete":
+                continue
+            data = json.loads(event["data"])
+            key = wanted.pop((data["transfer"]["username"], data["remoteFilename"]), None)
+            if key is not None:
+                found[key] = data["localFilename"]
+        if len(events) < EVENT_PAGE:
+            break
+        offset += EVENT_PAGE
+    return found
 
 
 def cancel_fetch(client: slskd_api.SlskdClient, ref: Mapping) -> None:

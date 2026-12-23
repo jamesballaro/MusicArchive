@@ -15,6 +15,11 @@ class Resolution:
     mb_release_id: str | None
     method: str  # 'isrc', 'search', 'manual' or 'none'
     confidence: float | None
+    mb_artist_ids_json: str | None = None
+    mb_release_group_id: str | None = None
+    release_date: str | None = None
+    disc_number: int | None = None
+    track_number: str | None = None  # text: vinyl numbers look like "A1"
 
 
 @dataclass(frozen=True, slots=True)
