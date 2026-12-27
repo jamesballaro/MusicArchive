@@ -38,6 +38,7 @@ from .scoring import build_target, rank
 
 # The Soulseek server bans accounts that search too often.
 SEARCH_INTERVAL_S = 7
+DOWNLOAD_INTERVAL_S = 5
 MAX_SEARCHES = 2
 MAX_DOWNLOADS = 5
 MAX_READY = 10  # don't search far ahead: results go stale
@@ -160,12 +161,15 @@ def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> 
 
 def fill_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
     """Start one more download if a slot is free."""
-    if run.search_only or count_jobs(conn, "DOWNLOADING") >= MAX_DOWNLOADS:
+    now = time.monotonic()
+    too_soon = now - run.last_download < DOWNLOAD_INTERVAL_S
+    if run.search_only or too_soon or count_jobs(conn, "DOWNLOADING") >= MAX_DOWNLOADS:
         return run
     row = conn.execute(NEXT_CANDIDATE, {"provider": soulseek.NAME}).fetchone()
     if row is None:
         return run
     start_download(conn, row["id"], row["job_id"])
+    run = replace(run, last_download=now)
     if soulseek.start_fetch(client, json.loads(row["provider_ref"])):
         return run
     fail_download(conn, row["id"], row["job_id"], "refused by peer", BACKOFF_DAYS)

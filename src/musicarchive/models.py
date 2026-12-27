@@ -90,4 +90,5 @@ class Run:
     searches: tuple[Search, ...] = ()
     watches: tuple[Watch, ...] = ()
     last_search: float = float("-inf")
+    last_download: float = float("-inf")
     outcomes: tuple[str, ...] = ()
