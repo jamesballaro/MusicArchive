@@ -61,7 +61,8 @@ def build_target(row) -> RecordingTarget:
     )
 
 
-def is_acceptable(target: RecordingTarget, c: Candidate) -> bool:
+def rejection(target: RecordingTarget, c: Candidate) -> str | None:
+    """The first check the file fails, or None if it is acceptable."""
     parts = re.split(r"[\\/]", c.filename)
     stem = set(words(parts[-1].rpartition(".")[0]))
     path = set(words(" ".join(parts)))
@@ -70,15 +71,21 @@ def is_acceptable(target: RecordingTarget, c: Candidate) -> bool:
     allowed = set(words(f"{target.title} {target.album or ''}"))
     version = set(words(" ".join(parts[-2:]))) & VERSION_WORDS
 
-    if c.ext not in EXTENSIONS or not title or not title <= stem or not artist <= path:
-        return False
+    if c.ext not in EXTENSIONS:
+        return "extension"
+    if not title or not title <= stem:
+        return "title"
+    if not artist <= path:
+        return "artist"
     if version - allowed:
-        return False
+        return "version"
     if target.duration_ms is None:
-        return True
+        return None
     if c.length_s is None:
-        return c.size >= MIN_BYTES_PER_SECOND * target.duration_ms / 1000
-    return abs(c.length_s * 1000 - target.duration_ms) <= DURATION_TOLERANCE_MS
+        big_enough = c.size >= MIN_BYTES_PER_SECOND * target.duration_ms / 1000
+        return None if big_enough else "size"
+    close = abs(c.length_s * 1000 - target.duration_ms) <= DURATION_TOLERANCE_MS
+    return None if close else "duration"
 
 
 def format_score(c: Candidate) -> float:
@@ -107,5 +114,5 @@ def score(target: RecordingTarget, c: Candidate) -> Scored:
 
 def rank(target: RecordingTarget, found: tuple[Candidate, ...], limit: int) -> tuple[Scored, ...]:
     """The best acceptable candidates, highest score first."""
-    accepted = (score(target, c) for c in found if is_acceptable(target, c))
+    accepted = (score(target, c) for c in found if rejection(target, c) is None)
     return tuple(sorted(accepted, key=lambda s: -s.score)[:limit])

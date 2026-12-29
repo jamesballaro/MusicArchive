@@ -35,6 +35,7 @@ from ..sql.db import (
 )
 from .resolve import COOLDOWN_SECONDS, MAX_CONSECUTIVE_FAILURES
 from .scoring import build_target, rank
+from .searchlog import append_record, search_record
 
 # The Soulseek server bans accounts that search too often.
 SEARCH_INTERVAL_S = 7
@@ -112,6 +113,7 @@ def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
         found = soulseek.poll_search(client, search.search_id)
         if found is None:
             continue
+        append_record(search_record(search, found))
         ranked = rank(search.target, found, MAX_CANDIDATES)
         query = search.target.queries[search.attempt]
         if ranked:
