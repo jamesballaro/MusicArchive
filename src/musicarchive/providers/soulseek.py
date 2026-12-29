@@ -101,6 +101,18 @@ def poll_fetch(client: slskd_api.SlskdClient, ref: Mapping) -> FetchStatus:
     return FetchStatus("active" if "InProgress" in state else "queued", done, state)
 
 
+def queue_position(client: slskd_api.SlskdClient, ref: Mapping) -> int | None:
+    """Place in the peer's upload queue. None if not queued there, or unknown."""
+    transfer = find_transfer(client, ref)
+    if transfer is None or transfer["state"] != "Queued, Remotely":
+        return None
+    try:
+        position = client.transfers.get_queue_position(ref["username"], transfer["id"])
+    except requests.RequestException:  # the peer may not answer: keep waiting
+        return None
+    return position if isinstance(position, int) else None
+
+
 def local_paths(client: slskd_api.SlskdClient, refs: Mapping[int, Mapping]) -> dict[int, str]:
     """Where each download ended up, from slskd's event log (newest first)."""
     wanted = {(ref["username"], ref["filename"]): key for key, ref in refs.items()}

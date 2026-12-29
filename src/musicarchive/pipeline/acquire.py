@@ -36,7 +36,7 @@ from ..sql.db import (
 )
 from .display import event_line, file_name, status_lines
 from .resolve import COOLDOWN_SECONDS, MAX_CONSECUTIVE_FAILURES
-from .scoring import build_target, rank
+from .scoring import MAX_POSITION, build_target, rank
 from .searchlog import append_record, search_record
 
 # The Soulseek server bans accounts that search too often.
@@ -53,6 +53,7 @@ BACKOFF_DAYS = (1, 7, 30, 90)
 STALE_AFTER = timedelta(hours=12)
 QUEUE_LIMIT_S = 30 * 60
 STALL_LIMIT_S = 5 * 60
+POSITION_INTERVAL_S = 60  # each position check contacts the peer
 MISSING_LIMIT_S = 60
 TICK_S = 1
 
@@ -198,11 +199,16 @@ def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> 
         return run
     previous = {w.candidate_id: w for w in run.watches}
     watches, outcomes = [], []
+    check_positions = time.monotonic() - run.last_position_check >= POSITION_INTERVAL_S
+    if check_positions:
+        run = replace(run, last_position_check=time.monotonic())
     for row in conn.execute(DOWNLOADING, {"provider": soulseek.NAME}).fetchall():
         ref = json.loads(row["provider_ref"])
         now = time.monotonic()
         status = soulseek.poll_fetch(client, ref)
         watch = advance(previous.get(row["id"]), row["id"], status, now)
+        position = soulseek.queue_position(client, ref) if check_positions else None
+        too_far = position is not None and position > MAX_POSITION
         path = None
         if status.phase == "done":  # not finished until we know where the file is
             path = soulseek.local_paths(client, {row["id"]: ref}).get(row["id"])
@@ -210,11 +216,13 @@ def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> 
             finish_download(conn, row["id"], row["job_id"], path)
             report("downloaded", file_name(ref["filename"]), f"from {ref['username']}")
             outcomes.append("downloaded")
-        elif status.phase == "failed" or timed_out(watch, now):
+        elif status.phase == "failed" or too_far or timed_out(watch, now):
             soulseek.cancel_fetch(client, ref)
             reason = status.detail or f"{status.phase} for too long"
             if status.phase == "done":
                 reason = "downloaded, but slskd logged no file path"
+            if too_far:
+                reason = f"queue position {position}"
             fail_download(conn, row["id"], row["job_id"], reason, BACKOFF_DAYS)
             report("failed_download", file_name(ref["filename"]), reason)
             outcomes.append("failed_download")

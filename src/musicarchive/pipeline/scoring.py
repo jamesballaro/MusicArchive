@@ -20,6 +20,8 @@ VERSION_WORDS = {
     "mix",
 }
 MIN_BYTES_PER_SECOND = 8000  # size check for files that report no length
+MAX_POSITION = 50  # further back than this in a peer's queue isn't worth waiting for
+LONG_QUEUE_PENALTY = 20
 
 _RADIO_EDIT = re.compile(r"\s+-\s+radio edit\s*$|\s*[(\[]radio edit[)\]]", re.IGNORECASE)
 
@@ -106,7 +108,8 @@ def score(target: RecordingTarget, c: Candidate) -> Scored:
         ("format", format_score(c)),
         ("album", 15.0 if album and album <= set(words(parent)) else 0.0),
         ("free_slot", 5.0 if c.free_slot else 0.0),
-        ("queue", -min(c.queue_length, 50) / 5),
+        ("queue", -min(c.queue_length, MAX_POSITION) / 5),
+        ("long_queue", -LONG_QUEUE_PENALTY if c.queue_length > MAX_POSITION else 0.0),
         ("speed", 5 * min(c.upload_speed / 1_000_000, 1)),
     )
     return Scored(c, sum(value for _, value in breakdown), breakdown)
