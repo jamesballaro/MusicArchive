@@ -16,6 +16,7 @@ NAME = "soulseek"  # stored with each candidate
 SEARCH_TIMEOUT_MS = 15000
 REQUEST_TIMEOUT_S = 30
 EVENT_PAGE = 100
+ERROR_CHARS = 300  # enough for the message without a whole stack trace
 
 ServiceError = requests.RequestException  # so callers need not import requests
 
@@ -35,7 +36,9 @@ def start_search(client: slskd_api.SlskdClient, query: str) -> str:
 
 def poll_search(client: slskd_api.SlskdClient, search_id: str) -> tuple[Candidate, ...] | None:
     """The unlocked files found, or None while the search is still running."""
-    if not client.searches.state(search_id)["isComplete"]:
+    state = client.searches.state(search_id)
+    # isComplete turns true before slskd saves the responses. endedAt is saved with them.
+    if not (state["isComplete"] and state.get("endedAt")):
         return None
     return tuple(
         Candidate(
@@ -58,16 +61,18 @@ def poll_search(client: slskd_api.SlskdClient, search_id: str) -> tuple[Candidat
     )
 
 
-def start_fetch(client: slskd_api.SlskdClient, ref: Mapping) -> bool:
-    """False if the peer is offline or refuses."""
+def start_fetch(client: slskd_api.SlskdClient, ref: Mapping) -> str | None:
+    """None once queued, otherwise the error slskd gave, in its own words."""
     file = {"filename": ref["filename"], "size": ref["size"]}
     try:
-        return client.transfers.enqueue(ref["username"], [file])
+        queued = client.transfers.enqueue(ref["username"], [file])
     except requests.HTTPError as exc:
         # slskd answers 500 when the peer is the problem.
         if exc.response is None or exc.response.status_code != 500:
             raise
-        return False
+        detail = exc.response.text.strip().strip('"')[:ERROR_CHARS]
+        return f"slskd error: {detail or 'no message'}"
+    return None if queued else "slskd error: the file was not queued"
 
 
 def find_transfer(client: slskd_api.SlskdClient, ref: Mapping) -> dict | None:

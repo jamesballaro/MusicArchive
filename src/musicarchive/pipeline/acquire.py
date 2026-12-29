@@ -172,9 +172,11 @@ def fill_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> R
         return run
     start_download(conn, row["id"], row["job_id"])
     run = replace(run, last_download=now)
-    if soulseek.start_fetch(client, json.loads(row["provider_ref"])):
+    error = soulseek.start_fetch(client, json.loads(row["provider_ref"]))
+    if error is None:
         return run
-    fail_download(conn, row["id"], row["job_id"], "refused by peer", BACKOFF_DAYS)
+    fail_download(conn, row["id"], row["job_id"], error, BACKOFF_DAYS)
+    tqdm.write(f"Download {error}")
     return replace(run, outcomes=(*run.outcomes, "failed_download"))
 
 

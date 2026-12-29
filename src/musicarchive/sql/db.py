@@ -146,6 +146,28 @@ SELECT id, provider_ref FROM candidate
 WHERE status = 'downloaded' AND local_path IS NULL AND provider = :provider
 """
 
+# Read by the search results page.
+JOB_STATES = "SELECT state, COUNT(*) FROM job GROUP BY state"
+CANDIDATE_STATUSES = "SELECT status, COUNT(*) FROM candidate GROUP BY status"
+FAILURE_REASONS = """
+SELECT REPLACE(reject_reason, json_extract(provider_ref, '$.username'), '<peer>') AS reason,
+  COUNT(*)
+FROM candidate WHERE status = 'failed' GROUP BY reason
+"""
+
+# A job with a failed download did have matches: its "no match" means they all failed.
+NO_MATCH_AFTER_FAILURE = """
+SELECT COUNT(*) FROM job j WHERE j.state = 'NO_MATCH'
+AND EXISTS (SELECT 1 FROM candidate c WHERE c.job_id = j.id AND c.status = 'failed')
+"""
+
+# Jobs with at least one failed file, and how many of those got another file instead.
+FAILED_DOWNLOAD_JOBS = """
+SELECT COUNT(*), COALESCE(SUM(EXISTS(
+  SELECT 1 FROM candidate d WHERE d.job_id = f.job_id AND d.status = 'downloaded')), 0)
+FROM (SELECT DISTINCT job_id FROM candidate WHERE status = 'failed') f
+"""
+
 # Columns added after the first release of schema.sql, for databases that predate them.
 ADDED_COLUMNS = (
     ("recording", "mb_artist_ids_json", "TEXT"),
