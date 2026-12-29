@@ -1,0 +1,8 @@
+# Environment
+./venv/
+__pycache__/
+
+# Search log
+searches.jsonl
+searches.html
+*.db*
