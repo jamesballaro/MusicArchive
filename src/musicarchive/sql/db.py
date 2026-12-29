@@ -95,11 +95,11 @@ WHERE r.spotify_id IS NULL
 ORDER BY l.added_at DESC
 """
 
-# Jobs waiting for a search, including those whose backoff has run out.
+# Jobs waiting for a search, including those whose backoff has run out. Those go first.
 ACQUIRE_QUEUE = """
 SELECT id FROM job
 WHERE state = 'WANTED' OR (state = 'NO_MATCH' AND next_attempt_at <= :now)
-ORDER BY priority DESC
+ORDER BY state = 'NO_MATCH' DESC, priority DESC
 """
 
 # A recording can have several Spotify tracks; the newest like describes it.
@@ -339,9 +339,12 @@ def start_download(conn: sqlite3.Connection, candidate_id: int, job_id: int) -> 
         move_job(conn, job_id, "DOWNLOADING", {"candidate_id": candidate_id})
 
 
-def finish_download(conn: sqlite3.Connection, candidate_id: int, job_id: int) -> None:
+def finish_download(conn: sqlite3.Connection, candidate_id: int, job_id: int, path: str) -> None:
     with conn:
-        conn.execute("UPDATE candidate SET status = 'downloaded' WHERE id = ?", (candidate_id,))
+        conn.execute(
+            "UPDATE candidate SET status = 'downloaded', local_path = ? WHERE id = ?",
+            (path, candidate_id),
+        )
         move_job(conn, job_id, "VALIDATING", {"candidate_id": candidate_id})
 
 

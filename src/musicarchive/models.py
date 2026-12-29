@@ -74,6 +74,8 @@ class Search:
     target: RecordingTarget
     attempt: int = 0  # index into target.queries
     search_id: str | None = None  # None: waiting to be sent
+    retries: int = 0  # times this query has come back empty
+    not_before: float = float("-inf")  # don't send until then
 
 
 @dataclass(frozen=True, slots=True)

@@ -41,6 +41,9 @@ from .searchlog import append_record, search_record
 SEARCH_INTERVAL_S = 7
 DOWNLOAD_INTERVAL_S = 5
 MAX_SEARCHES = 2
+# A query can get nothing one minute and dozens of files the next.
+EMPTY_RETRIES = 2
+RETRY_DELAY_S = 60
 MAX_DOWNLOADS = 5
 MAX_READY = 10  # don't search far ahead: results go stale
 MAX_CANDIDATES = 4
@@ -63,7 +66,12 @@ def advance(watch: Watch | None, candidate_id: int, status: FetchStatus, now: fl
 
 
 def timed_out(watch: Watch, now: float) -> bool:
-    limits = {"queued": QUEUE_LIMIT_S, "active": STALL_LIMIT_S, "missing": MISSING_LIMIT_S}
+    limits = {
+        "queued": QUEUE_LIMIT_S,
+        "active": STALL_LIMIT_S,
+        "missing": MISSING_LIMIT_S,
+        "done": MISSING_LIMIT_S,  # finished, but slskd has not logged the path
+    }
     limit = limits.get(watch.status.phase)
     return limit is not None and now - watch.since > limit
 
@@ -77,7 +85,9 @@ def replace_at(items: tuple, index: int, *new) -> tuple:
 
 def admit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
     """Start work on the next queued job if there is room."""
-    full = len(run.searches) >= MAX_SEARCHES
+    now = time.monotonic()
+    # A search waiting to retry doesn't hold a slot, so other jobs carry on.
+    full = sum(s.search_id is not None or s.not_before <= now for s in run.searches) >= MAX_SEARCHES
     backlog = not run.search_only and count_jobs(conn, "CANDIDATES_READY") >= MAX_READY
     if not run.queue or full or backlog:
         return run
@@ -95,10 +105,11 @@ def admit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
 def submit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
     """Send one waiting search, no faster than the rate limit."""
     now = time.monotonic()
-    if now - run.last_search < SEARCH_INTERVAL_S:
+    in_flight = sum(s.search_id is not None for s in run.searches)
+    if now - run.last_search < SEARCH_INTERVAL_S or in_flight >= MAX_SEARCHES:
         return run
     for index, search in enumerate(run.searches):
-        if search.search_id is None:
+        if search.search_id is None and now >= search.not_before:
             search_id = soulseek.start_search(client, search.target.queries[search.attempt])
             searches = replace_at(run.searches, index, replace(search, search_id=search_id))
             return replace(run, searches=searches, last_search=now)
@@ -114,6 +125,10 @@ def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
         if found is None:
             continue
         append_record(search_record(search, found))
+        if not found and search.retries < EMPTY_RETRIES:
+            later = time.monotonic() + RETRY_DELAY_S
+            retry = replace(search, search_id=None, retries=search.retries + 1, not_before=later)
+            return replace(run, searches=replace_at(run.searches, index, retry))
         ranked = rank(search.target, found, MAX_CANDIDATES)
         query = search.target.queries[search.attempt]
         if ranked:
@@ -121,7 +136,7 @@ def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
             tqdm.write(f"Found {len(ranked)} for {search.target.title!r}")
             outcome = "found"
         elif search.attempt + 1 < len(search.target.queries):
-            retry = replace(search, attempt=search.attempt + 1, search_id=None)
+            retry = replace(search, attempt=search.attempt + 1, search_id=None, retries=0)
             return replace(run, searches=replace_at(run.searches, index, retry))
         else:
             if not soulseek.is_online(client):  # an empty result from a dropped login means nothing
@@ -146,13 +161,18 @@ def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> 
         now = time.monotonic()
         status = soulseek.poll_fetch(client, ref)
         watch = advance(previous.get(row["id"]), row["id"], status, now)
-        if status.phase == "done":
-            finish_download(conn, row["id"], row["job_id"])
+        path = None
+        if status.phase == "done":  # not finished until we know where the file is
+            path = soulseek.local_paths(client, {row["id"]: ref}).get(row["id"])
+        if path:
+            finish_download(conn, row["id"], row["job_id"], path)
             tqdm.write(f"Downloaded {ref['filename']}")
             outcomes.append("downloaded")
         elif status.phase == "failed" or timed_out(watch, now):
             soulseek.cancel_fetch(client, ref)
             reason = status.detail or f"{status.phase} for too long"
+            if status.phase == "done":
+                reason = "downloaded, but slskd logged no file path"
             fail_download(conn, row["id"], row["job_id"], reason, BACKOFF_DAYS)
             tqdm.write(f"Download failed ({reason}): {ref['filename']}")
             outcomes.append("failed_download")
