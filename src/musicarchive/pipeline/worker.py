@@ -9,6 +9,7 @@ from ..providers import soulseek
 from ..resolver.musicbrainz import configure
 from ..sql.db import connect
 from .acquire import acquire
+from .display import summary
 from .ingest import sync_liked
 from .resolve import resolve
 
@@ -48,7 +49,10 @@ def main() -> None:
     if args.command == "acquire":
         host = os.environ.get("SLSKD_HOST", "http://localhost:5030")
         client = soulseek.connect(host, os.environ["SLSKD_API_KEY"])
-        print(acquire(conn, client, args.limit, args.search_only))
+        try:
+            print(summary(acquire(conn, client, args.limit, args.search_only)))
+        except KeyboardInterrupt:
+            raise SystemExit("\nStopped. Run acquire again to carry on.") from None
     if args.command in ("all", "ingest") and not args.dry_run:
         print(sync_liked(conn, retrieve_sp_client(), full=args.full))
     if resolving:

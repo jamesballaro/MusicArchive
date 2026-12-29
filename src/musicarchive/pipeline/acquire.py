@@ -8,13 +8,14 @@ import json
 import sqlite3
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 
 from slskd_api import SlskdClient
 from tqdm import tqdm
 
-from ..models import FetchStatus, Run, Search, Watch
+from ..models import FetchStatus, RecordingTarget, Run, Search, Watch
 from ..providers import soulseek
 from ..sql.db import (
     ACQUIRE_QUEUE,
@@ -33,6 +34,7 @@ from ..sql.db import (
     start_download,
     utcnow,
 )
+from .display import event_line, file_name, status_lines
 from .resolve import COOLDOWN_SECONDS, MAX_CONSECUTIVE_FAILURES
 from .scoring import build_target, rank
 from .searchlog import append_record, search_record
@@ -76,8 +78,45 @@ def timed_out(watch: Watch, now: float) -> bool:
     return limit is not None and now - watch.since > limit
 
 
+def describe(target: RecordingTarget) -> str:
+    return f"{', '.join(target.artists)} – {target.title}"
+
+
 def replace_at(items: tuple, index: int, *new) -> tuple:
     return items[:index] + new + items[index + 1 :]
+
+
+# ---------- Output ----------
+
+
+def report(kind: str, subject: str, detail: str = "") -> None:
+    """Print one log line above the status block."""
+    tqdm.write(event_line(time.strftime("%H:%M:%S"), kind, subject, detail))
+
+
+@contextmanager
+def status_bars(height: int):
+    """Lines pinned to the bottom of the terminal. Off when output is not a terminal."""
+    bars = [
+        tqdm(bar_format="{desc}", position=i, leave=False, disable=None, dynamic_ncols=True)
+        for i in range(height)
+    ]
+    try:
+        yield bars
+    finally:
+        for bar in bars:
+            bar.close()
+
+
+def current_status(conn: sqlite3.Connection, run: Run) -> tuple[str, ...]:
+    return status_lines(
+        run,
+        count_jobs(conn, "DOWNLOADING"),
+        count_jobs(conn, "CANDIDATES_READY"),
+        MAX_DOWNLOADS,
+        MAX_READY,
+        time.monotonic(),
+    )
 
 
 # ---------- Steps ----------
@@ -133,7 +172,10 @@ def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
         query = search.target.queries[search.attempt]
         if ranked:
             save_candidates(conn, search.job_id, query, ranked)
-            tqdm.write(f"Found {len(ranked)} for {search.target.title!r}")
+            best = ranked[0]
+            noun = "candidate" if len(ranked) == 1 else "candidates"
+            detail = f"{len(ranked)} {noun}, best {best.candidate.ext} ({best.score:.0f})"
+            report("found", describe(search.target), detail)
             outcome = "found"
         elif search.attempt + 1 < len(search.target.queries):
             retry = replace(search, attempt=search.attempt + 1, search_id=None, retries=0)
@@ -142,7 +184,7 @@ def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
             if not soulseek.is_online(client):  # an empty result from a dropped login means nothing
                 raise soulseek.ServiceError("slskd lost its Soulseek login")
             record_no_match(conn, search.job_id, BACKOFF_DAYS)
-            tqdm.write(f"No match for {search.target.title!r}")
+            report("no_match", describe(search.target))
             outcome = "no_match"
         return replace(
             run, searches=replace_at(run.searches, index), outcomes=(*run.outcomes, outcome)
@@ -166,7 +208,7 @@ def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> 
             path = soulseek.local_paths(client, {row["id"]: ref}).get(row["id"])
         if path:
             finish_download(conn, row["id"], row["job_id"], path)
-            tqdm.write(f"Downloaded {ref['filename']}")
+            report("downloaded", file_name(ref["filename"]), f"from {ref['username']}")
             outcomes.append("downloaded")
         elif status.phase == "failed" or timed_out(watch, now):
             soulseek.cancel_fetch(client, ref)
@@ -174,7 +216,7 @@ def check_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> 
             if status.phase == "done":
                 reason = "downloaded, but slskd logged no file path"
             fail_download(conn, row["id"], row["job_id"], reason, BACKOFF_DAYS)
-            tqdm.write(f"Download failed ({reason}): {ref['filename']}")
+            report("failed_download", file_name(ref["filename"]), reason)
             outcomes.append("failed_download")
         else:
             watches.append(watch)
@@ -192,11 +234,13 @@ def fill_downloads(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> R
         return run
     start_download(conn, row["id"], row["job_id"])
     run = replace(run, last_download=now)
-    error = soulseek.start_fetch(client, json.loads(row["provider_ref"]))
+    ref = json.loads(row["provider_ref"])
+    error = soulseek.start_fetch(client, ref)
     if error is None:
+        report("requested", file_name(ref["filename"]), f"from {ref['username']}")
         return run
     fail_download(conn, row["id"], row["job_id"], error, BACKOFF_DAYS)
-    tqdm.write(f"Download {error}")
+    report("failed_download", file_name(ref["filename"]), error)
     return replace(run, outcomes=(*run.outcomes, "failed_download"))
 
 
@@ -210,7 +254,7 @@ def locate_files(conn: sqlite3.Connection, client: SlskdClient) -> None:
     try:
         save_local_paths(conn, soulseek.local_paths(client, refs))
     except soulseek.ServiceError as exc:
-        tqdm.write(f"Could not look up file paths: {exc!r}")
+        report("warning", "Could not look up file paths", repr(exc))
 
 
 def finished(conn: sqlite3.Connection, run: Run) -> bool:
@@ -234,23 +278,26 @@ def acquire(
     run = Run(queue=tuple(row["id"] for row in jobs), search_only=search_only)
     failures = 0
 
-    while not finished(conn, run):
-        try:
-            if not soulseek.is_online(client):
-                raise soulseek.ServiceError("slskd is not logged in to Soulseek")
-            for step in STEPS:
-                run = step(conn, client, run)
-            failures = 0
-        except soulseek.ServiceError as exc:
-            failures += 1
-            if failures >= MAX_CONSECUTIVE_FAILURES:
-                tqdm.write(f"Stopping after {failures} failed requests in a row: {exc!r}")
-                break
-            tqdm.write(f"{exc!r}. Pausing {COOLDOWN_SECONDS}s")
-            time.sleep(COOLDOWN_SECONDS)
-            # slskd may have restarted and forgotten our searches, so send them again.
-            run = replace(run, searches=tuple(replace(s, search_id=None) for s in run.searches))
-        time.sleep(TICK_S)
+    with status_bars(len(current_status(conn, run))) as bars:
+        while not finished(conn, run):
+            try:
+                if not soulseek.is_online(client):
+                    raise soulseek.ServiceError("slskd is not logged in to Soulseek")
+                for step in STEPS:
+                    run = step(conn, client, run)
+                failures = 0
+            except soulseek.ServiceError as exc:
+                failures += 1
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    report("warning", f"Stopping after {failures} failed requests", repr(exc))
+                    break
+                report("warning", f"Pausing {COOLDOWN_SECONDS}s", repr(exc))
+                time.sleep(COOLDOWN_SECONDS)
+                # slskd may have restarted and forgotten our searches, so send them again.
+                run = replace(run, searches=tuple(replace(s, search_id=None) for s in run.searches))
+            for bar, line in zip(bars, current_status(conn, run)):
+                bar.set_description_str(line)
+            time.sleep(TICK_S)
 
     locate_files(conn, client)
     counts = Counter(found=0, no_match=0, downloaded=0, failed_download=0)
