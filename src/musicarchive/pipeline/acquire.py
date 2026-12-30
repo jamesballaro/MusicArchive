@@ -142,6 +142,19 @@ def admit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
     return replace(run, queue=rest, searches=(*run.searches, Search(job_id, target)))
 
 
+def next_query(conn: sqlite3.Connection, run: Run, index: int) -> Run:
+    """Move a search on to its next query, or give up on the job if that was the last."""
+    search = run.searches[index]
+    if search.attempt + 1 < len(search.target.queries):
+        retry = replace(search, attempt=search.attempt + 1, search_id=None, retries=0)
+        return replace(run, searches=replace_at(run.searches, index, retry))
+    record_no_match(conn, search.job_id, BACKOFF_DAYS)
+    report("no_match", describe(search.target))
+    return replace(
+        run, searches=replace_at(run.searches, index), outcomes=(*run.outcomes, "no_match")
+    )
+
+
 def submit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
     """Send one waiting search, no faster than the rate limit."""
     now = time.monotonic()
@@ -150,9 +163,13 @@ def submit(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
         return run
     for index, search in enumerate(run.searches):
         if search.search_id is None and now >= search.not_before:
-            search_id = soulseek.start_search(client, search.target.queries[search.attempt])
+            search_id, error = soulseek.start_search(client, search.target.queries[search.attempt])
+            run = replace(run, last_search=now)  # a refused query counts towards the limit
+            if error is not None:
+                report("warning", f"Query refused: {search.target.queries[search.attempt]}", error)
+                return next_query(conn, run, index)
             searches = replace_at(run.searches, index, replace(search, search_id=search_id))
-            return replace(run, searches=searches, last_search=now)
+            return replace(run, searches=searches)
     return run
 
 
@@ -170,26 +187,19 @@ def collect(conn: sqlite3.Connection, client: SlskdClient, run: Run) -> Run:
             retry = replace(search, search_id=None, retries=search.retries + 1, not_before=later)
             return replace(run, searches=replace_at(run.searches, index, retry))
         ranked = rank(search.target, found, MAX_CANDIDATES)
-        query = search.target.queries[search.attempt]
         if ranked:
-            save_candidates(conn, search.job_id, query, ranked)
+            save_candidates(conn, search.job_id, search.target.queries[search.attempt], ranked)
             best = ranked[0]
             noun = "candidate" if len(ranked) == 1 else "candidates"
             detail = f"{len(ranked)} {noun}, best {best.candidate.ext} ({best.score:.0f})"
             report("found", describe(search.target), detail)
-            outcome = "found"
-        elif search.attempt + 1 < len(search.target.queries):
-            retry = replace(search, attempt=search.attempt + 1, search_id=None, retries=0)
-            return replace(run, searches=replace_at(run.searches, index, retry))
-        else:
-            if not soulseek.is_online(client):  # an empty result from a dropped login means nothing
-                raise soulseek.ServiceError("slskd lost its Soulseek login")
-            record_no_match(conn, search.job_id, BACKOFF_DAYS)
-            report("no_match", describe(search.target))
-            outcome = "no_match"
-        return replace(
-            run, searches=replace_at(run.searches, index), outcomes=(*run.outcomes, outcome)
-        )
+            return replace(
+                run, searches=replace_at(run.searches, index), outcomes=(*run.outcomes, "found")
+            )
+        last = search.attempt + 1 == len(search.target.queries)
+        if last and not soulseek.is_online(client):  # empty after a dropped login means nothing
+            raise soulseek.ServiceError("slskd lost its Soulseek login")
+        return next_query(conn, run, index)
     return run
 
 

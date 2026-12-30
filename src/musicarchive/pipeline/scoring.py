@@ -44,7 +44,7 @@ def search_title(title: str) -> str:
 def build_queries(title: str, artist: str, album: str) -> tuple[str, ...]:
     combos = ((artist, title), (artist, album, title), (title, album))
     queries = (" ".join(w for part in combo for w in words(part)) for combo in combos)
-    return tuple(dict.fromkeys(q for q in queries if q))
+    return tuple(dict.fromkeys(q for q in queries if any(len(w) > 1 for w in q.split())))
 
 
 def build_target(row) -> RecordingTarget:
