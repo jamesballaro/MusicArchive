@@ -9,13 +9,13 @@ import json
 import re
 import time
 import unicodedata
-from datetime import UTC, datetime
 
 import musicbrainzngs as mb
 from musicbrainzngs import musicbrainz as _mbz
 from tqdm import tqdm
 
 from ..models import Resolution
+from ..sql.db import cache_get, cache_put
 
 # Seconds to wait after each failed try: 10 tries over about 5 minutes per request.
 RETRY_DELAYS = (2, 4, 8, 16, 30, 45, 60, 60, 60)
@@ -70,21 +70,9 @@ def _search(**params) -> list[dict]:
     return _request(lambda: mb.search_recordings(**params)["recording-list"], RETRY_DELAYS)
 
 
-def _cached(conn, key: str) -> list[dict] | None:
-    row = conn.execute("SELECT body FROM mb_cache WHERE key = ?", (key,)).fetchone()
-    return json.loads(row[0]) if row else None
-
-
-def _save(conn, key: str, recordings: list[dict]) -> None:
-    conn.execute(
-        "INSERT OR REPLACE INTO mb_cache (key, body, fetched_at) VALUES (?, ?, ?)",
-        (key, json.dumps(recordings), datetime.now(UTC).isoformat(timespec="seconds")),
-    )
-
-
 def isrc_recordings(conn, isrcs: list[str]) -> dict[str, list[dict]]:
     """Recordings for each ISRC, asking for all the uncached ones in one query."""
-    found = {isrc: _cached(conn, f"isrc:{isrc}") for isrc in set(isrcs)}
+    found = {isrc: cache_get(conn, f"isrc:{isrc}") for isrc in set(isrcs)}
     missing = sorted(isrc for isrc, recordings in found.items() if recordings is None)
     if not missing:
         return found
@@ -105,14 +93,14 @@ def isrc_recordings(conn, isrcs: list[str]) -> dict[str, list[dict]]:
     with conn:
         for isrc in missing:
             found[isrc] = [r for r in results if isrc in r["isrc-list"]]
-            _save(conn, f"isrc:{isrc}", found[isrc])
+            cache_put(conn, f"isrc:{isrc}", found[isrc])
     return found
 
 
 def lookup_recordings(conn, isrc: str) -> list[dict]:
     """Direct ISRC lookup: one per request, and releases come without their release group."""
     key = f"lookup:{isrc}"
-    recordings = _cached(conn, key)
+    recordings = cache_get(conn, key)
     if recordings is None:
         try:
             recordings = _request(
@@ -124,18 +112,18 @@ def lookup_recordings(conn, isrc: str) -> list[dict]:
                 raise
             recordings = []
         with conn:
-            _save(conn, key, recordings)
+            cache_put(conn, key, recordings)
     return recordings
 
 
 def text_recordings(conn, title: str, artist: str) -> list[dict]:
     """Title and artist search, one query per track."""
     key = "text:" + json.dumps([title, artist])
-    recordings = _cached(conn, key)
+    recordings = cache_get(conn, key)
     if recordings is None:
         recordings = _search(recording=title, artist=artist, strict=True, limit=25)
         with conn:
-            _save(conn, key, recordings)
+            cache_put(conn, key, recordings)
     return recordings
 
 

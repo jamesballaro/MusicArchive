@@ -29,9 +29,19 @@ def is_online(client: slskd_api.SlskdClient) -> bool:
     return bool(client.server.state().get("isLoggedIn"))
 
 
-def start_search(client: slskd_api.SlskdClient, query: str) -> str:
+def error_detail(exc: requests.HTTPError, expected: int) -> str:
+    """slskd's message for the expected status. Anything else is re-raised."""
+    if exc.response is None or exc.response.status_code != expected:
+        raise exc
+    return exc.response.text.strip().strip('"')[:ERROR_CHARS]
+
+
+def start_search(client: slskd_api.SlskdClient, query: str) -> tuple[str | None, str | None]:
     """Returns the search id."""
-    return client.searches.search_text(query, searchTimeout=SEARCH_TIMEOUT_MS)["id"]
+    try:
+        return client.searches.search_text(query, searchTimeout=SEARCH_TIMEOUT_MS)["id"], None
+    except requests.HTTPError as exc:
+        return None, error_detail(exc, 400)
 
 
 def poll_search(client: slskd_api.SlskdClient, search_id: str) -> tuple[Candidate, ...] | None:
@@ -68,10 +78,7 @@ def start_fetch(client: slskd_api.SlskdClient, ref: Mapping) -> str | None:
         queued = client.transfers.enqueue(ref["username"], [file])
     except requests.HTTPError as exc:
         # slskd answers 500 when the peer is the problem.
-        if exc.response is None or exc.response.status_code != 500:
-            raise
-        detail = exc.response.text.strip().strip('"')[:ERROR_CHARS]
-        return f"slskd error: {detail or 'no message'}"
+        return f"slskd error: {error_detail(exc, 500) or 'no message'}"
     return None if queued else "slskd error: the file was not queued"
 
 

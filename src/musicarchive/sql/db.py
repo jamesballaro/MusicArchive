@@ -139,13 +139,6 @@ VALUES
    :length_s, :score, :score_json, 'pending', :now)
 """
 
-
-# Downloads whose file we have not found on disk yet.
-UNLOCATED = """
-SELECT id, provider_ref FROM candidate
-WHERE status = 'downloaded' AND local_path IS NULL AND provider = :provider
-"""
-
 # Read by the search results page.
 JOB_STATES = "SELECT state, COUNT(*) FROM job GROUP BY state"
 CANDIDATE_STATUSES = "SELECT status, COUNT(*) FROM candidate GROUP BY status"
@@ -369,12 +362,3 @@ def fail_download(
             move_job(conn, job_id, "CANDIDATES_READY", {"failed": candidate_id})
     if not remaining:
         record_no_match(conn, job_id, backoff_days)
-
-
-def save_local_paths(conn: sqlite3.Connection, paths: dict[int, str]) -> None:
-    """Candidate id to the file's path on disk."""
-    with conn:
-        conn.executemany(
-            "UPDATE candidate SET local_path = ? WHERE id = ?",
-            [(path, candidate_id) for candidate_id, path in paths.items()],
-        )
